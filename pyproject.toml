@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mcp-lint"
+name = "mcp-lint-cli"
 version = "0.4.0"
 description = "A design linter for MCP server tools"
 readme = "README.md"
