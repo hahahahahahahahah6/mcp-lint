@@ -25,7 +25,10 @@ your server ships.
 No dependencies — stdlib only, Python 3.9+.
 
 ```bash
-# clone and run directly
+# install from this checkout (provides the mcp-lint console script)
+python3 -m pip install .
+
+# or clone and run directly
 git clone https://github.com/hahahahahahahahah6/mcp-lint
 cd mcp-lint
 python3 mcp_lint.py audit tools.json
@@ -38,6 +41,7 @@ array of tool definitions (`{name, description, inputSchema}`).
 
 ```bash
 mcp-lint audit tools.json              # human-readable table
+cat tools.json | mcp-lint audit -         # read from stdin
 mcp-lint audit tools.json --json       # machine-readable JSON
 mcp-lint audit tools.json --fail-under 80   # exit 1 if score < 80 (CI gate)
 ```
@@ -53,7 +57,7 @@ mcp-lint audit — 4 tool(s), design score: 85/100 (2 error(s), 2 warning(s))
   handle_data  (score 64/100)
     - [missing-description] (error) tool has no description (-20)
     - [vague-name] (warning) name contains a vague filler word (-6)
-    - [empty-schema] (error) inputSchema has no properties at all (-10)
+    - [empty-schema] (error) inputSchema lists required params but defines no properties (-10)
 
   list_issues  (score 90/100)
     - [no-pagination] (error) list-style tool has no limit/offset/cursor/page param (-10)
@@ -71,8 +75,9 @@ mcp-lint audit — 4 tool(s), design score: 85/100 (2 error(s), 2 warning(s))
 | `long-description` | warning | description over 600 chars — context tax (−5) |
 | `vague-name` | warning | name contains do/make/handle/process/manage/util/data (−6) |
 | `no-pagination` | error | list/search/find/get_all/query/all tool with no limit/offset/cursor/page param (−10) |
-| `destructive-no-confirm` | error | delete/remove/destroy/drop/purge tool with no confirm/approve/dry-run hint in description (−15) |
-| `empty-schema` | error | inputSchema has no properties at all (−10) |
+| `destructive-no-confirm` | error | delete/remove/destroy/drop/purge/erase/wipe/truncate tool with no confirmation property or confirm/approve/dry-run hint (−15) |
+| `empty-schema` | error | inputSchema lists required params but defines no properties (−10) |
+| `undefined-required` | error | required params are not defined in non-empty properties (−10) |
 | `schema-bloat` | warning | more than 8 required params (−5) |
 | `near-duplicate-names` | warning | pairwise: same token bag in different order, identical names, or Levenshtein-close names with overlapping input shape / near-identical descriptions — a confusable pair (−12) |
 
@@ -80,6 +85,13 @@ Each tool starts at 100 and loses points per finding; the server score is
 the mean of its tool scores. 100 = clean. Severity is advisory — the score
 math is unchanged — but CI can now distinguish "will confuse the agent"
 (errors) from "worth a cleanup pass" (warnings).
+
+### v0.4: robust input and schema checks
+
+Read JSON from stdin with `-`, including UTF-8 BOM files. The linter now
+handles `input_schema` and recursive `allOf` properties, flags
+`undefined-required` parameters, and recognizes more pagination and
+confirmation hints. Empty tool lists and malformed inputs produce errors.
 
 ### v0.3: rule severity levels
 
@@ -128,7 +140,7 @@ well-designed and still expensive. Run both.
 ## Tests
 
 ```bash
-python3 -m unittest tests.test_smoke -v
+python3 -m unittest discover -s tests -v
 ```
 
 ## License
