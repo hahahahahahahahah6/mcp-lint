@@ -28,7 +28,7 @@ import re
 import sys
 from typing import Any, Dict, List
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 # ---------------------------------------------------------------------------
 # Rule catalogue: rule id -> (weight deducted from tool score, severity,
@@ -50,6 +50,7 @@ RULES: Dict[str, tuple] = {
         "destructive tool description has no confirm/approve/dry-run hint",
     ),
     "empty-schema": (10, "error", "inputSchema lists required params but defines no properties"),
+    "undefined-required": (10, "error", "required params not defined in properties"),
     "schema-bloat": (5, "warning", "more than 8 required params"),
     "near-duplicate-names": (
         12,
@@ -60,32 +61,70 @@ RULES: Dict[str, tuple] = {
 
 VAGUE_TOKENS = {"do", "make", "handle", "process", "manage", "util", "data"}
 LISTING_TOKENS = {"list", "search", "find", "get_all", "query", "all"}
-DESTRUCTIVE_TOKENS = {"delete", "remove", "destroy", "drop", "purge"}
-PAGINATION_PARAMS = {"limit", "offset", "cursor", "page", "pagesize", "page_size",
-                     "max_results", "per_page", "top_k"}
-CONFIRM_HINTS = ("confirm", "approve", "dry-run", "dry run")
+DESTRUCTIVE_TOKENS = {"delete", "remove", "destroy", "drop", "purge", "erase", "wipe", "truncate"}
+PAGINATION_PARAMS = {"limit", "offset", "cursor", "page", "pagesize", "maxresults",
+                     "perpage", "topk", "pagetoken", "nextcursor", "cursortoken",
+                     "pagenumber", "nextpagetoken", "startindex"}
+CONFIRM_PARAMS = {"confirm", "confirmation", "approved", "dryrun"}
+CONFIRM_RE = re.compile(r"\b(?:confirmation|confirm(?:ed)?|approval|approve(?:d)?|dry[- ]run)\b", re.I)
+NEGATION_RE = re.compile(r"\b(?:without|no|not|never|skip|bypass)\b(?:\W+\w+){0,3}\W*$", re.I)
+
+
+def _normalize(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.lower())
 
 
 def _tokens(name: str) -> List[str]:
     """Split a tool name into lowercase tokens on separators and case edges."""
-    name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name or "")
+    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name or "")
+    name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
     return re.split(r"[^a-z0-9]+", name.lower())
 
 
+def _schema_parts(schema: Any) -> tuple:
+    props: Dict[str, Any] = {}
+    required: List[str] = []
+    if not isinstance(schema, dict):
+        return props, required
+    children = schema.get("allOf")
+    if isinstance(children, list):
+        for child in children:
+            child_props, child_required = _schema_parts(child)
+            props.update(child_props)
+            required.extend(child_required)
+    own_props = schema.get("properties")
+    if isinstance(own_props, dict):
+        props.update(own_props)
+    own_required = schema.get("required")
+    if isinstance(own_required, list):
+        required.extend(x for x in own_required if isinstance(x, str))
+    return props, list(dict.fromkeys(required))
+
+
+def _schema(tool: Dict[str, Any]) -> Any:
+    return tool.get("inputSchema") if "inputSchema" in tool else tool.get("input_schema")
+
+
 def _properties(tool: Dict[str, Any]) -> Dict[str, Any]:
-    schema = tool.get("inputSchema") or {}
-    if not isinstance(schema, dict):
-        return {}
-    props = schema.get("properties") or {}
-    return props if isinstance(props, dict) else {}
+    return _schema_parts(_schema(tool))[0]
 
 
-def _required(schema_tool: Dict[str, Any]) -> List[str]:
-    schema = schema_tool.get("inputSchema") or {}
-    if not isinstance(schema, dict):
-        return []
-    req = schema.get("required") or []
-    return list(req) if isinstance(req, list) else []
+def _required(tool: Dict[str, Any]) -> List[str]:
+    return _schema_parts(_schema(tool))[1]
+
+
+def _validate_tool(tool: Any, index: Any = None) -> None:
+    label = "tool" if index is None else "tool at index %s" % index
+    if not isinstance(tool, dict):
+        raise ValueError("%s must be an object" % label)
+    for field in ("name", "description"):
+        if field in tool and not isinstance(tool[field], str):
+            raise ValueError("%s has non-string %s" % (label, field))
+
+
+def _has_confirmation(description: str) -> bool:
+    return any(not NEGATION_RE.search(description[max(0, match.start() - 60):match.start()])
+               for match in CONFIRM_RE.finditer(description))
 
 
 # ---------------------------------------------------------------------------
@@ -143,8 +182,8 @@ def _shape_overlap(t1: Dict[str, Any], t2: Dict[str, Any]) -> float:
     """Overlap of inputSchema property names, normalized by the smaller set.
     Two zero-parameter tools have identical (empty) shapes -> 1.0; a tool
     with params vs one without -> 0.0."""
-    p1 = set(_properties(t1))
-    p2 = set(_properties(t2))
+    p1 = {_normalize(p) for p in _properties(t1) if isinstance(p, str)}
+    p2 = {_normalize(p) for p in _properties(t2) if isinstance(p, str)}
     if not p1 and not p2:
         return 1.0
     if not p1 or not p2:
@@ -159,7 +198,7 @@ def find_near_duplicate_pairs(tools: List[Dict[str, Any]]) -> List[tuple]:
     for i in range(len(tools)):
         for j in range(i + 1, len(tools)):
             n1, n2 = names[i], names[j]
-            if not n1 or not n2:
+            if not _norm_name(n1) or not _norm_name(n2):
                 continue
             # (a) Same token bag in a different order — the classic
             # search_items vs item_search — or the same name modulo
@@ -201,8 +240,9 @@ def find_near_duplicate_pairs(tools: List[Dict[str, Any]]) -> List[tuple]:
 
 def lint_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
     """Lint one tool definition -> {name, findings, score}."""
+    _validate_tool(tool)
     name = tool.get("name") or "<unnamed>"
-    description = tool.get("description") or ""
+    description = (tool.get("description") or "").strip()
     findings: List[Dict[str, str]] = []
 
     def add(rule_id: str) -> None:
@@ -228,7 +268,7 @@ def lint_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
 
     # 3. listing tool without pagination
     if tokens & LISTING_TOKENS:
-        param_names = {p.lower() for p in props}
+        param_names = {_normalize(p) for p in props if isinstance(p, str)}
         if not (param_names & PAGINATION_PARAMS):
             add("no-pagination")
 
@@ -240,8 +280,8 @@ def lint_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
     destructive_hint = (annotations.get("destructiveHint")
                         if isinstance(annotations, dict) else None)
     if tokens & DESTRUCTIVE_TOKENS and destructive_hint is None:
-        lowered = description.lower()
-        if not any(h in lowered for h in CONFIRM_HINTS):
+        param_names = {_normalize(p) for p in props if isinstance(p, str)}
+        if not (param_names & CONFIRM_PARAMS) and not _has_confirmation(description):
             add("destructive-no-confirm")
 
     # 5. empty schema. A schema with no properties AND no required params is
@@ -251,8 +291,14 @@ def lint_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
     if not props and _required(tool):
         add("empty-schema")
 
+    required = _required(tool)
+    undefined = [name for name in required if name not in props]
+    if props and undefined:
+        add("undefined-required")
+        findings[-1]["hint"] = "required param(s) not defined in properties: " + ", ".join(undefined)
+
     # 6. schema bloat
-    if len(_required(tool)) > 8:
+    if len(required) > 8:
         add("schema-bloat")
 
     score = max(0, 100 - sum(f["weight"] for f in findings))
@@ -261,12 +307,19 @@ def lint_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
 
 def load_tools(path: str) -> List[Dict[str, Any]]:
     """Load tool definitions from a bare array or a tools/list result object."""
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
+    if path == "-":
+        data = json.loads(sys.stdin.read().lstrip("\ufeff"))
+    else:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            data = json.load(fh)
 
     if isinstance(data, list):
         tools = data
     elif isinstance(data, dict):
+        if "error" in data and "result" not in data and "tools" not in data:
+            error = data["error"]
+            message = error.get("message") if isinstance(error, dict) else error
+            raise ValueError("JSON-RPC error" + (": " + str(message) if message else ""))
         result = data.get("result", data)
         tools = result.get("tools") if isinstance(result, dict) else None
         if tools is None:
@@ -279,10 +332,14 @@ def load_tools(path: str) -> List[Dict[str, Any]]:
 
     if not isinstance(tools, list):
         raise ValueError("'tools' is not a JSON array")
+    for index, tool in enumerate(tools):
+        _validate_tool(tool, index)
     return tools
 
 
 def audit(tools: List[Dict[str, Any]]) -> Dict[str, Any]:
+    for index, tool in enumerate(tools):
+        _validate_tool(tool, index)
     tool_reports = [lint_tool(t) for t in tools]
 
     # Cross-tool rule: near-duplicate names. Applied here (not in lint_tool)
@@ -334,7 +391,7 @@ def render_table(report: Dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def main(argv: List[str] | None = None) -> int:
+def main(argv: List[str] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="mcp-lint",
         description="Lint MCP server tool definitions for design mistakes.",
@@ -351,8 +408,12 @@ def main(argv: List[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "audit":
+        if args.fail_under is not None and not 0 <= args.fail_under <= 100:
+            parser.error("--fail-under must be between 0 and 100")
         try:
             tools = load_tools(args.file)
+            if not tools:
+                raise ValueError("no tools to audit")
         except FileNotFoundError:
             print(f"mcp-lint: error: file not found: {args.file}",
                   file=sys.stderr)
